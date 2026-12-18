@@ -69,8 +69,6 @@ Column {
   Text {
     textFormat: Text.PlainText
     anchors.horizontalCenter: parent.horizontalCenter
-    // MPRIS reports HasTrackList false and the IPC has no queue read, so a count is
-    // the most this panel can honestly say about what is coming next.
     text: root.service && root.service.total > 0 ? root.service.total + " in queue" : ""
     color: root.dim
     font.family: root.fontFamily

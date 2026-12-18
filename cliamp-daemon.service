@@ -6,7 +6,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.config/omarchy/plugins/io.github.thisisgm.cliampui/cliamp-daemon-start
+ExecStart=/usr/bin/cliamp --daemon
 Restart=on-failure
 RestartSec=5
 
@@ -20,8 +20,6 @@ ProtectSystem=strict
 ProtectHome=read-only
 # ProtectHome takes /run/user too, and the PipeWire socket lives there.
 ReadWritePaths=%t
-# The rate pin is read and removed here, and the panel helper creates the directory from outside this unit.
-ReadWritePaths=-%S/omarchy/cliampui
 PrivateTmp=yes
 NoNewPrivileges=yes
 CapabilityBoundingSet=

@@ -12,10 +12,6 @@ Item {
   // The panel writes this so nothing polls while the popup is shut.
   property bool panelOpen: false
 
-  // Rate following has to notice a track change with nothing on screen, so it is the
-  // second consumer of cliamp's status and keeps the poll alive on its own.
-  readonly property bool wantsStatus: panelOpen || followNativeRate
-
   property var status: Model.defaultStatus()
   property string lastError: ""
 
@@ -52,9 +48,8 @@ Item {
   readonly property string artist: String(status.artist || (player ? player.trackArtist : "") || "")
   readonly property string album: String(status.album || (player ? player.trackAlbum : "") || "")
 
-  // cliamp publishes no mpris:artUrl for anything, local or remote, so the cover is
-  // derived from the Subsonic stream URL it does publish. The MPRIS value is still
-  // preferred in case a future release starts sending one.
+  // cliamp 3 names the cover in its state. MPRIS and the Subsonic stream URL are the
+  // fallbacks for a track that arrives without one.
   // Held rather than recomputed to empty. The cover is derived from the stream path, so
   // any moment without a status, between tracks or while the socket changes owner,
   // would otherwise blank the artwork and flash the placeholder.
@@ -63,6 +58,8 @@ Item {
 
   readonly property string resolvedArtUrl: {
     if (!running) return ""
+    var fromState = safeArtUrl(status.artUrl)
+    if (fromState.length > 0) return fromState
     var fromMpris = player ? safeArtUrl(player.trackArtUrl) : ""
     if (fromMpris.length > 0) return fromMpris
     return safeArtUrl(Model.coverArtUrlFromStreamPath(status.path, artSizePx))
@@ -79,11 +76,9 @@ Item {
     return 0
   }
 
-  // Measured on 1.63.2: seeking a Navidrome track advances the queue instead of moving
-  // within it, because these arrive as HTTP streams and cliamp cannot reposition one. A
-  // duration is still known, so the bar is drawn, but it must not be interactive.
   readonly property bool hasProgress: running && lengthSec > 0
-  readonly property bool canSeek: hasProgress && !isStream
+  // cliamp 3 can seek most Navidrome tracks and says so for each one.
+  readonly property bool canSeek: hasProgress && status.seekable === true
 
   readonly property bool shuffle: status.shuffle === true
   readonly property string repeat: String(status.repeat || "Off")
@@ -140,8 +135,8 @@ Item {
   function playPause() {
     pendingPlaying = isPlaying ? 0 : 1
     playHold.restart()
-    if (send('{"cmd":"toggle"}')) { settleTimer.restart(); return }
-    if (running) player.togglePlaying()
+    if (call("act", "player.toggle")) { settleTimer.restart(); return }
+    if (player) player.togglePlaying()
   }
 
   // Never let an optimistic flip stick if cliamp disagrees.
@@ -153,50 +148,76 @@ Item {
   }
 
   function next() {
-    if (send('{"cmd":"next"}')) { settleTimer.restart(); return }
-    if (running) player.next()
+    if (call("act", "player.next")) { settleTimer.restart(); return }
+    if (player) player.next()
   }
 
   function previous() {
-    if (send('{"cmd":"prev"}')) { settleTimer.restart(); return }
-    if (running) player.previous()
+    if (call("act", "player.prev")) { settleTimer.restart(); return }
+    if (player) player.previous()
   }
 
-  // Measured on 1.63.2: the socket seek takes a delta, not a position, whatever
-  // `cliamp seek --help` says. The delta comes off the interpolated position rather than
-  // the last polled one, which is up to a whole poll interval stale. MPRIS is the fallback.
   function seekTo(targetSec) {
     if (!canSeek) return
     var target = Math.max(0, Math.min(lengthSec, Number(targetSec) || 0))
-    var delta = Math.round(target - positionSec)
     positionSec = target
-    if (send('{"cmd":"seek","value":' + delta + '}')) { settleTimer.restart(); return }
+    if (call("act", "player.seek", { position: target })) { settleTimer.restart(); return }
     if (player) player.seek(target - Number(player.position || 0))
   }
 
   function seekBy(deltaSec) { seekTo(positionSec + Number(deltaSec || 0)) }
 
-  // cliamp speaks newline delimited JSON on its own socket, so status needs no
-  // subprocess at all. One connection replaces a spawn every couple of seconds.
-  readonly property string socketPath: (Quickshell.env("HOME") || "") + "/.config/cliamp/cliamp.sock"
+  // cliamp 3 speaks newline delimited JSON on its own socket. One connection carries
+  // every request, and a subscription pushes each change of the state, so a shut panel
+  // polls nothing and still knows what is playing.
+  readonly property string socketPath: (Quickshell.env("CLIAMP_CONFIG_DIR")
+    || (Quickshell.env("HOME") || "") + "/.config/cliamp") + "/cliamp.sock"
+  property int _seq: 0
 
-  function refreshStatus() {
-    if (!ipcConnected) return
-    ipcLoader.item.write('{"cmd":"status"}\n')
+  // Returns the sequence number of the request, or 0 when it could not be sent.
+  function call(tag, method, params) {
+    if (!ipcConnected) return 0
+    _seq += 1
+    var request = { version: 3, id: tag + ":" + _seq, method: method }
+    if (params) request.params = params
+    ipcLoader.item.write(JSON.stringify(request) + "\n")
     ipcLoader.item.flush()
+    return _seq
   }
 
-  // Every verb the docs define on the socket goes the same way.
-  function send(payload) {
-    if (!ipcConnected) return false
-    ipcLoader.item.write(payload + "\n")
-    ipcLoader.item.flush()
-    return true
+  function refreshStatus() { call("status", "state.get") }
+
+  function acceptState(state) {
+    var parsed = Model.parseState(state)
+    if (!parsed.ok) return
+    status = parsed
+    positionSec = parsed.positionSec
   }
 
-  // cliamp resolves lyrics itself, from embedded tags then LRCLIB then NetEase, and
-  // serves them on the same socket. Undocumented, measured: {"cmd":"lyrics"} answers
-  // {"ok":true,"lyrics":[{"start":30.23,"text":"..."}]}.
+  function acceptFrame(raw) {
+    var frame = Model.parseFrame(raw)
+    if (frame.kind === "event") {
+      if (frame.event === "state") acceptState(frame.body)
+      // cliamp drops a subscriber that reads too slowly and asks it to come back.
+      else if (frame.event === "events.overflow") subscribe()
+      return
+    }
+    if (frame.kind !== "reply") return
+    if (frame.tag === "lyrics") { acceptLyrics(frame); return }
+    if (frame.tag === "songs" || frame.tag === "albums" || frame.tag === "lists" || frame.tag === "saved") {
+      acceptLibrary(frame)
+      return
+    }
+    lastError = frame.error
+    if (!frame.ok) return
+    if (frame.tag === "status") acceptState(frame.body)
+    else if (frame.body.state) acceptState(frame.body.state)
+  }
+
+  function subscribe() { call("sub", "events.subscribe", { topics: ["state"] }) }
+
+  // cliamp resolves lyrics itself, from embedded tags and then online, and serves them
+  // on the same socket. The lookup can take seconds, so it only runs with the panel open.
   property var lyrics: []
   property string lyricsTrackPath: ""
 
@@ -228,47 +249,24 @@ Item {
     ? String(lyrics[activeLyricIndex].text || "")
     : ""
 
-  property string lyricsPendingPath: ""
+  // The reply carries the sequence number of its request, so one that arrives after the
+  // track changed is recognised and dropped.
+  property int _lyricsSeq: 0
 
   function refreshLyrics() {
     var path = String(status.path || "")
-    if (path.length === 0) { lyrics = []; lyricsTrackPath = ""; return }
     if (path === lyricsTrackPath) return
     lyrics = []
-    // One request outstanding at a time. The reply carries no track, so the path the
-    // single outstanding request was sent for is the only thing that can attribute it.
-    if (lyricsPendingPath.length > 0) return
-    // Marked fetched only once the request is actually out, or one dropped write
-    // suppresses every retry for the rest of the track.
-    if (send('{"cmd":"lyrics"}')) { lyricsPendingPath = path; lyricsTrackPath = path; lyricsTimeout.restart() }
+    _lyricsSeq = path.length > 0 ? call("lyrics", "lyrics.get") : 0
+    // Marked fetched only once the request is out, or one dropped write suppresses
+    // every retry for the rest of the track.
+    lyricsTrackPath = _lyricsSeq > 0 ? path : ""
   }
 
-  // cliamp answers every request, so this only fires when a reply arrives in a shape the
-  // router does not recognise. Only the slot is freed: the track keeps its fetched mark,
-  // so one lost reply costs that track its lyrics rather than a request every 5 seconds.
-  Timer {
-    id: lyricsTimeout
-    interval: 5000
-    repeat: false
-    onTriggered: root.lyricsPendingPath = ""
-  }
-
-  // A reply lost with the connection is worth asking for again, and only that case is.
-  function dropLyricsRequest() {
-    if (lyricsPendingPath.length === 0) return
-    lyricsPendingPath = ""
-    lyricsTrackPath = ""
-  }
-
-  function acceptLyrics(raw) {
-    var wanted = lyricsPendingPath
-    lyricsPendingPath = ""
-    lyricsTimeout.stop()
-    if (wanted === String(status.path || "")) { lyrics = Model.parseLyrics(raw); return }
-    // The track changed while this was in flight, so it answers a question nobody is
-    // asking now. Re-arm and ask again for whatever is playing.
-    lyricsTrackPath = ""
-    refreshLyrics()
+  function acceptLyrics(frame) {
+    if (frame.seq !== _lyricsSeq) return
+    _lyricsSeq = 0
+    lyrics = frame.ok ? Model.parseLyrics(frame.body) : []
   }
 
   function syncPosition() {
@@ -283,6 +281,19 @@ Item {
   // connected or path ever tries again, so every retry has to be a brand new Socket.
   readonly property bool ipcConnected: !!(ipcLoader.item && ipcLoader.item.connected)
 
+  // Watched here and not inside the Socket, which can report a connection before the
+  // Loader has handed it over, and a request sent then is lost. The subscription answers
+  // with the current state at once.
+  onIpcConnectedChanged: {
+    if (ipcConnected) {
+      subscribe()
+      if (panelOpen) readLibrary()
+      return
+    }
+    // A lyrics request lost with the connection is worth asking for again.
+    if (_lyricsSeq > 0) { _lyricsSeq = 0; lyricsTrackPath = "" }
+  }
+
   Loader {
     id: ipcLoader
     active: true
@@ -290,29 +301,9 @@ Item {
       path: root.socketPath
       connected: true
 
-      // On connect ask for status at once; on drop abandon the lyrics request in flight.
-      onConnectionStateChanged: {
-        if (connected) { root.refreshStatus(); return }
-        root.dropLyricsRequest()
-      }
-
       parser: SplitParser {
         splitMarker: "\n"
-        onRead: function (line) {
-          var raw = String(line || "")
-          var kind = Model.messageKind(raw)
-          // Every command answers on this socket too, and an acknowledgement carries no
-          // track, so parsing one as a status blanked the panel until the next poll.
-          // An acknowledgement that failed is the only report a command ever gets.
-          if (kind === "lyrics") { root.acceptLyrics(raw); return }
-          if (kind === "ack") { root.lastError = Model.ackError(raw); return }
-          if (kind !== "status") return
-          var parsed = Model.parseStatus(raw)
-          root.status = parsed
-          root.lastError = parsed.ok ? "" : parsed.lastError
-          // The feed carries position, so the local tick only fills the gaps between polls.
-          if (parsed.ok) root.positionSec = Number(parsed.positionSec || 0)
-        }
+        onRead: function (line) { root.acceptFrame(String(line || "")) }
       }
     }
   }
@@ -369,11 +360,12 @@ Item {
     onRunningChanged: if (!running) root.bands = []
   }
 
+  // Events say nothing about the position alone, so an open panel still asks for it.
   Timer {
     id: statusTimer
     interval: root.statusIntervalMs
     repeat: true
-    running: root.wantsStatus && root.ipcConnected
+    running: root.panelOpen && root.ipcConnected
     triggeredOnStart: true
     onTriggered: root.refreshStatus()
   }
@@ -412,7 +404,8 @@ Item {
     readSinkRate()
     readOutputLatency()
     readSinkAvailability()
-    readPlaylists()
+    readSourceRate()
+    refreshLyrics()
     readLibrary()
   }
 
@@ -465,13 +458,12 @@ Item {
     }
   }
 
-  // cliamp reaches PipeWire through the ALSA compatibility layer, so its stream
-  // announces itself as "PipeWire ALSA [cliamp]" rather than as a native client.
+  // cliamp reaches PipeWire through the ALSA compatibility layer, as "alsa_playback.cliamp".
+  // Matched by name, because the properties of a node stay empty until it is tracked.
   readonly property var streamNode: {
     for (var i = 0; i < nodes.length; i++) {
       var n = nodes[i]
-      if (!n || !n.isStream || !n.properties) continue
-      if (String(n.properties["application.name"] || "").indexOf("cliamp") >= 0) return n
+      if (n && n.isStream && String(n.name || "").indexOf("cliamp") >= 0) return n
     }
     return null
   }
@@ -504,9 +496,9 @@ Item {
   property int sinkRate: 0
 
   readonly property string codec: codecFromPath(status.path)
-  // A Subsonic URL is judged by whether cliamp asked for format=raw. A local file is
+  // A Subsonic URL is judged by the format cliamp asked for, null when unknown. A local file is
   // judged by its container, since nothing re-encoded it on the way in.
-  readonly property bool transcoded: status.path.indexOf("/rest/stream") >= 0
+  readonly property var transcoded: status.path.indexOf("/rest/stream") >= 0
     ? Model.transcodedFromPath(status.path)
     : (codec === "MP3" || codec === "OGG" || codec === "OPUS")
   // Any attenuation alters samples, so only an exact 0 dB counts. Setting volume over
@@ -586,7 +578,7 @@ Item {
 
   // ---- rate following ----
 
-  readonly property bool followSourceRate: boolSetting("followSourceRate", true)
+  readonly property bool followSourceRate: boolSetting("followSourceRate", false)
   property int forcedRate: 0
 
   function matchRate() {
@@ -629,114 +621,80 @@ Item {
   onStreamRateChanged: {
     if (followSourceRate && isPlaying) matchRate()
     else rateSettleTimer.restart()
-    // The node is destroyed and remade by a daemon relaunch, so this always fires
-    // after one. That re-check is what settles a track change that happened while
-    // the relaunch helper was still running and its change event was swallowed.
-    considerNativeRate()
   }
 
   Component.onDestruction: releaseRate()
 
   // ---- actions ----
 
-  property var playlists: []
+  // cliamp 3 serves the whole library over the socket: playlists, albums and song search.
+  // Playlists and albums are listed once and filtered here. Songs are searched by the
+  // server, because a library can hold far more of them than a list should load.
+  readonly property string libraryProvider: "navidrome"
+  readonly property int albumPageSize: 500
+  readonly property int songLimit: 50
+
   property var results: []
   property string libraryQuery: ""
-
-  // Server rows on their own. Saved playlists are matched locally and merged in front,
-  // so a playlist list arriving late does not need a second server round trip.
-  property var _libraryRows: []
-
-  readonly property string libraryHelper: String(Qt.resolvedUrl("cliamp-library")).replace("file://", "")
+  property var _savedRows: []
+  property var _listRows: []
+  property var _albumRows: []
+  property var _albumPages: []
+  property var _songRows: []
+  property int _songSeq: 0
+  property int _albumSeq: 0
 
   function _recomputeResults() {
-    results = Model.matchPlaylists(playlists, libraryQuery).concat(_libraryRows)
+    results = Model.matchRows(_listRows.concat(_savedRows), libraryQuery)
+      .concat(_songRows)
+      .concat(Model.matchRows(_albumRows, libraryQuery))
   }
 
-  // The query this helper run was dispatched for, so a keystroke that arrives while
-  // one is in flight is not silently dropped and does not leave stale rows on screen.
-  property string _dispatchedQuery: ""
+  function readLibrary() {
+    call("lists", "provider.playlists", { provider: libraryProvider })
+    call("saved", "provider.playlists", { provider: "local" })
+    _albumPages = []
+    _readAlbums(0)
+  }
 
-  // The library is browsed straight off the Subsonic server using the token cliamp
-  // already published, so picking something never has to stop the daemon.
-  function readLibrary() { _dispatchLibrary() }
+  function _readAlbums(offset) {
+    _albumSeq = call("albums", "provider.albums",
+      { provider: libraryProvider, offset: offset, limit: albumPageSize })
+  }
 
   function search(query) {
-    libraryQuery = String(query || "")
+    libraryQuery = String(query || "").trim()
+    _songRows = []
+    _songSeq = libraryQuery.length > 0
+      ? call("songs", "provider.search", { provider: libraryProvider, query: libraryQuery, limit: songLimit })
+      : 0
     _recomputeResults()
-    _dispatchLibrary()
   }
 
-  // One dispatcher, so a refresh cannot quietly replace an active search with the
-  // full album list while the playlist rows are still filtered by the query.
-  function _dispatchLibrary() {
-    if (albumProcess.running) return
-    _dispatchedQuery = libraryQuery
-    albumProcess.command = libraryQuery.length > 0
-      ? [libraryHelper, "search", libraryQuery]
-      : [libraryHelper, "albums", "200"]
-    albumProcess.running = true
+  function acceptLibrary(frame) {
+    var items = frame.ok ? frame.body.items : []
+    if (frame.tag === "lists") _listRows = Model.playlistRows(items, libraryProvider)
+    else if (frame.tag === "saved") _savedRows = Model.playlistRows(items, "local")
+    else if (frame.tag === "songs") {
+      // An answer to an earlier keystroke.
+      if (frame.seq !== _songSeq) return
+      _songRows = Model.songRows(items, libraryProvider)
+    } else {
+      if (frame.seq !== _albumSeq) return
+      _albumPages = _albumPages.concat(Model.albumRows(items, libraryProvider))
+      if (frame.ok && frame.body.next_offset > 0) { _readAlbums(frame.body.next_offset); return }
+      _albumRows = _albumPages
+    }
+    _recomputeResults()
   }
 
+  // A playlist or an album replaces the queue. A song is added to the queue and starts
+  // at once, so picking one does not throw away what was lined up.
   function playResult(item) {
     if (!item) return
-    if (item.kind === "playlist") { loadPlaylist(String(item.name)); return }
-    if (albumPlayProcess.running || !item.id) return
-    albumPlayProcess.command = [libraryHelper,
-      item.kind === "song" ? "play-song" : "play", String(item.id)]
-    albumPlayProcess.running = true
-  }
-
-  Process {
-    id: albumProcess
-    command: []
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        root._libraryRows = Model.parseResults(text)
-        root._recomputeResults()
-      }
-    }
-    onExited: if (root._dispatchedQuery !== root.libraryQuery) root._dispatchLibrary()
-  }
-
-  Process {
-    id: albumPlayProcess
-    command: []
-    onExited: settleTimer.restart()
-  }
-
-  function readPlaylists() {
-    if (playlistProcess.running) return
-    playlistProcess.command = [cliampPath, "playlist", "list"]
-    playlistProcess.running = true
-  }
-
-  Process {
-    id: playlistProcess
-    command: []
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        root.playlists = Model.parsePlaylists(text)
-        root._recomputeResults()
-      }
-    }
-  }
-
-  // Loading a saved playlist is the only way a headless daemon can reach a Navidrome
-  // library: the playlist keeps resolved stream URLs, and the browser is TUI only.
-  // Measured: load starts playing on its own, so nothing follows it here. The play that
-  // used to be sent 700 ms later was the only delayed action in the plugin.
-  function loadPlaylist(name) {
-    if (!name) return
-    if (send('{"cmd":"load","playlist":' + JSON.stringify(String(name)) + '}')) {
-      settleTimer.restart()
-      return
-    }
-    if (actionProcess.running) return
-    actionProcess.command = [cliampPath, "load", String(name)]
-    actionProcess.running = true
+    if (item.kind === "playlist") call("act", "queue.load", { provider: item.provider, playlist: item.id })
+    else if (item.kind === "album") call("act", "queue.load", { provider: item.provider, album: item.id })
+    else call("act", "queue.add", { tracks: [item.track], play: true })
     settleTimer.restart()
   }
 
@@ -755,33 +713,15 @@ Item {
   }
 
   function setDevice(name) {
-    if (actionProcess.running || !name) return
-    actionProcess.command = [cliampPath, "device", String(name)]
-    actionProcess.running = true
+    if (name && call("act", "device.set", { name: String(name) })) settleTimer.restart()
   }
 
-  function toggleShuffle() {
-    if (actionProcess.running) return
-    actionProcess.command = [cliampPath, "shuffle"]
-    actionProcess.running = true
-  }
+  function toggleShuffle() { call("act", "queue.shuffle") }
 
-  function cycleRepeat() {
-    if (actionProcess.running) return
-    actionProcess.command = [cliampPath, "repeat"]
-    actionProcess.running = true
-  }
+  function cycleRepeat() { call("act", "queue.repeat") }
 
-  // cliamp cannot attach to a running instance, so the helper stops the daemon for
-  // the life of the terminal session and starts it again afterwards. Without that,
-  // opening the player spawns a second copy that the panel cannot see.
   property int sourceRate: 0
 
-  readonly property bool followNativeRate: boolSetting("followNativeRate", false)
-  readonly property string nativeRateHelper: String(Qt.resolvedUrl("cliamp-daemon-rate-apply")).replace("file://", "")
-  // The rate already asked for, so an output the hardware or cliamp refuses is not
-  // requested again in a loop on every status poll.
-  property int attemptedNativeRate: 0
   readonly property string sourceRateHelper: String(Qt.resolvedUrl("cliamp-source-rate")).replace("file://", "")
 
   // Resolved per track, because cliamp exposes no source rate of its own.
@@ -814,53 +754,16 @@ Item {
   // One handler only. A second onStatusChanged in this object is "Property value set
   // multiple times", which fails the whole Service and removes the widget from the bar.
   onStatusChanged: {
-    if (!wantsStatus) return
+    // Events arrive with the panel shut too, and nobody reads lyrics or the signal line then.
+    if (!panelOpen) return
     readSourceRate()
-    // Nobody reads lyrics behind a shut panel, so that half stays panel only.
-    if (panelOpen) refreshLyrics()
+    refreshLyrics()
   }
 
-  // Relaunching cliamp is the only way to change its output rate, so this is gated
-  // hard: only while the daemon itself is what is running, only when the file really
-  // differs, and never twice for the same rate.
-  onSourceRateChanged: considerNativeRate()
-
-  function considerNativeRate() {
-    if (!followNativeRate) return
-    if (nativeRateProcess.running) return
-    if (sourceRate <= 0 || streamRate <= 0) return
-    if (Math.abs(sourceRate - streamRate) <= 1) { attemptedNativeRate = 0; return }
-    // 88.2 and 176.4 kHz are not accepted output rates, so relaunching would land on
-    // the default and gap the audio for nothing.
-    if (!Model.isSupportedOutputRate(sourceRate)) return
-    if (attemptedNativeRate === sourceRate) return
-    attemptedNativeRate = sourceRate
-    nativeRateProcess.command = [nativeRateHelper, String(sourceRate)]
-    nativeRateProcess.running = true
-  }
-
-  Process {
-    id: nativeRateProcess
-    command: []
-    // Re-check on exit as well: a track change during the relaunch is swallowed by
-    // the running guard, and the stream node can settle before or after this exit,
-    // so both this and onStreamRateChanged re-evaluate and the guards dedupe them.
-    onExited: { settleTimer.restart(); root.considerNativeRate() }
-  }
-
-  // No socket handover any more. cliamp allows one instance per user, so this is only
-  // ever offered when nothing owns the socket, and the in panel library removes the
-  // reason to open a terminal player at all.
+  // cliamp allows one instance per user, so this is only offered when none is running.
   function openPlayer() {
     if (running) return
     Quickshell.execDetached(["uwsm-app", "--", "foot", "--title=cliamp", cliampPath])
-  }
-
-  Process {
-    id: actionProcess
-    command: []
-    // A cliamp verb takes a moment to land, so the panel re-reads rather than guessing.
-    onExited: settleTimer.restart()
   }
 
   Timer {

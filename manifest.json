@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "id": "io.github.thisisgm.cliampui",
+  "id": "io.github.palashisback.cliampui",
   "name": "Cliamp",
-  "version": "0.1.11",
-  "author": "GM",
+  "version": "0.2.0",
+  "author": "GM, cliamp 3 port by palashisback",
   "license": "MIT",
   "description": "Cliamp in the Omarchy bar: now playing with album art, transport, output routing, and whether the signal reaching the DAC is bit-perfect.",
   "kinds": [
@@ -20,11 +20,10 @@
     "defaultSection": "right",
     "defaults": {
       "statusIntervalSec": 2,
-      "followSourceRate": true,
+      "followSourceRate": false,
       "hideWhenStopped": true,
       "cliampPath": "",
-      "lyricTrimMs": 0,
-      "followNativeRate": false
+      "lyricTrimMs": 0
     },
     "schema": [
       {
@@ -40,13 +39,6 @@
         "type": "boolean",
         "label": "Match the audio graph rate to the track",
         "description": "Retunes PipeWire to the track's sample rate while cliamp plays, and restores it afterwards. Affects every application on this machine while music is playing.",
-        "defaultValue": true
-      },
-      {
-        "key": "followNativeRate",
-        "type": "boolean",
-        "label": "Relaunch cliamp at the track's native sample rate",
-        "description": "cliamp fixes its output rate at launch and cannot follow a file, so playing hi-res natively means restarting it. Off by default: the restart gaps the audio, and since cliamp cannot seek a stream, a Navidrome queue comes back at its first track. Works with the panel closed: turning it on keeps the status poll running so the rate follows every track change.",
         "defaultValue": false
       },
       {

@@ -1,4 +1,23 @@
-# Cliamp
+# Cliamp for Omarchy, cliamp 3 port
+
+> **This is a fork of [thisisgm/omarchy-cliampui](https://github.com/thisisgm/omarchy-cliampui)
+> by GM, updated for cliamp 3.** The design, the panel and most of the code are GM's work.
+> If you find it useful, please [support the original author](#support).
+> The original speaks cliamp's first socket protocol, which cliamp 3 refuses.
+
+## What this fork changes
+
+Tested with cliamp 3.0.2 and Navidrome. cliamp 1 and 2 are not supported.
+
+- Speaks version 3 of the cliamp protocol, and subscribes to changes rather than polling.
+- Browses playlists, albums and songs through cliamp itself. The helper that called the
+  server directly is gone, and so is the scratch playlist that held a login token.
+- Shows the playlists saved in Navidrome, not only the ones saved in cliamp.
+- Navidrome tracks can be scrubbed, because cliamp 3 can seek them.
+- Picking a song adds it to the queue and plays it, so the queue is kept.
+- Rate following is off by default, because it affects every application.
+- Relaunching cliamp at a track's native rate is removed.
+
 
 [cliamp](https://www.cliamp.stream/) in the Omarchy bar: what is playing, where it is
 routed, and whether the audio reaching your DAC is bit-perfect.
@@ -15,12 +34,12 @@ which is what PipeWire does by default to everything.
   interface, so it costs nothing while the panel is shut.
 - **A live level meter** driven by PipeWire's own peak data, not by a second process.
 - **Transport**: play, pause, next, previous, shuffle and repeat, plus a scrubber that
-  hides itself for radio rather than pretending a stream can be seeked.
+  hides itself for live radio, which cannot be seeked.
 - **Output routing** per application. Switching here moves cliamp's own stream and
   leaves the system default alone, so your notifications keep going where they were.
 - **A signal verdict** that only says "bit-perfect" when it really is, and otherwise
   names the specific thing in the way.
-- **Rate following**, on by default: the audio graph is retuned to the track's sample
+- **Rate following**, off by default: the audio graph is retuned to the track's sample
   rate while cliamp plays, and released the moment it stops.
 - **The line being sung**, one line under the analyzer, resolved by cliamp and read off
   the same socket. It is offset by the real output latency, so it lines up with what
@@ -30,8 +49,9 @@ which is what PipeWire does by default to everything.
 
 Three conditions must all hold before the words "bit-perfect" appear:
 
-1. The server sent the original file. cliamp requests `format=raw` from Navidrome and
-   gets untranscoded FLAC, so this normally holds for a self-hosted library.
+1. The server sent the original file. Set `format = "raw"` under `[navidrome]` in
+   `~/.config/cliamp/config.toml` to ask for it. Without that the panel cannot tell, and
+   says `no resampling after cliamp` instead of `bit-perfect`.
 2. The sink rate equals the stream rate, read back from the sink after any change,
    never assumed from the rate that was requested.
 3. Gain is unity. cliamp must be at 0 dB, because any attenuation alters samples.
@@ -60,7 +80,7 @@ back from the sink, so the panel cannot claim a route it did not get.
 | `space` / `enter` | play or pause, or pick a device when the output list is open |
 | `n` / `b` | next and back |
 | `j` / `k` / `up` / `down` | move the cursor when a list is open |
-| `h` / `l` / `left` / `right` | seek 5 seconds. Inert on a stream, where a seek would skip the track |
+| `h` / `l` / `left` / `right` | seek 5 seconds. Inert on live radio |
 | `o` | open and close the output list |
 | `s` | shuffle |
 | `r` | repeat |
@@ -90,23 +110,21 @@ Left click opens the panel, right click plays or pauses without opening it.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| Seconds between status refreshes | 2 | polls while the panel is open, and always while native rate following is on |
-| Match the audio graph rate to the track | on | see the warning below |
-| Relaunch cliamp at the track's native rate | off | see the warning below |
+| Seconds between status refreshes | 2 | polls only while the panel is open |
+| Match the audio graph rate to the track | off | see the warning below |
 | Lyric timing trim in milliseconds | 0 | added on top of the measured output latency |
 | Hide the icon when cliamp is not running | on | |
 | Path to cliamp | empty | empty means find it on `PATH` |
 
 ## Notes worth reading once
 
-**It runs headless.** `cliamp-daemon.service` keeps a daemon alive across logins, so
+**It can run headless.** The optional `cliamp-daemon.service` keeps a daemon alive across logins, so
 closing a terminal never stops the music. Pick a saved playlist from the panel's
 Library section and it plays with nothing else open.
 
 **The unit is sandboxed.** `cliamp-daemon.service` runs under `UMask=0077` with a
-read-only system and home, writable only in `~/.config/cliamp`, all of `$XDG_RUNTIME_DIR`
-and the state directory the sample-rate pin lives in, which `systemd-analyze --user
-security` scores 3.7 rather than the 9.4 an unconstrained unit gets. What keeps the log,
+read-only system and home, writable only in `~/.config/cliamp`, and all of
+`$XDG_RUNTIME_DIR`. What keeps the log,
 the history file and the saved playlists private is the mode of `~/.config/cliamp`
 itself: nothing inside a directory nobody else can enter is reachable whatever its own
 mode says. The `chmod` at the end of Install is what puts it there, since `cliamp setup`
@@ -115,39 +133,22 @@ configuration directory it did not create alone. The umask is the second layer, 
 covers what the daemon creates rather than what a cliamp TUI creates in a terminal under
 your login umask.
 
-**The library is browsed in the panel, not in a terminal.** cliamp publishes the
-current stream URL in its status, and that URL carries a salted Subsonic token, so
-the panel reaches `getAlbumList2`, `getAlbum`, `getSong` and `search3` with it. Your
-password is never handled here and never asked for. The token itself is a credential,
-and it is the one cliamp already publishes and already writes into the playlist files
-it saves, so nothing new is exposed and nothing is cached by this plugin.
+**The library is browsed through cliamp.** The panel asks cliamp for the playlists,
+albums and songs over its socket, so it never contacts the server for them and never
+handles your password. The stream and cover addresses cliamp reports do carry a salted
+Subsonic token. The panel uses them to load the cover and to read the track's sample
+rate, and writes them nowhere.
 
-Choosing an album or a song overwrites a single scratch playlist named `cliampui` and
-loads it, which replaces the queue in place, so the daemon never stops and the music
-never pauses to let you pick something. Reusing one file means browsing does not leave
-a playlist behind every time you press something, at the cost of one reserved name: a
-saved playlist called `cliampui` would be overwritten, so that name is hidden from the
-browse list. Choosing a saved playlist row loads that playlist directly and writes
-nothing. Whatever is at that name is replaced rather than written through, and the
-file is created owner only, because its stream URLs carry the token.
-
-**Browsing works before anything is playing.** The token is borrowed from whatever
-cliamp is streaming, so a daemon that just started has none to lend. The playlists on
-disk carry the same token in their stream URLs, and those are read instead, which means
-the library is browsable from a cold start without anything being stored anywhere.
-
-**One field searches songs, albums and saved playlists.** Rows are tagged with what
-they are. Artists are not a row of their own, because an artist name already brings
-up their albums and there would be nothing to play on an artist by itself. Choosing a
-song plays that one song: cliamp has no jump-to-track command, so starting its album
-from the right place is not something this can offer.
+**One field searches songs, albums and playlists.** Rows are tagged with what they are.
+Songs are searched by the server. Playlists and albums are matched by name and artist. A
+playlist or an album replaces the queue. A song is added to the queue and plays at once.
 
 **cliamp is only launched when nothing is running.** It allows one instance per user,
 so starting it while the daemon holds the socket would create a second, IPC-less copy
 this panel cannot see. The Start row therefore appears only when the socket is free.
 
 **Lyrics are cliamp's, not this plugin's.** cliamp resolves them from embedded tags,
-then LRCLIB, then NetEase, and answers `{"cmd":"lyrics"}` on its socket with a list of
+then LRCLIB, then NetEase, and answers `lyrics.get` on its socket with a list of
 timestamped lines. The panel only draws them, so nothing here reaches the network and
 a track with no lyrics shows no line at all.
 
@@ -158,11 +159,8 @@ subtracted automatically and re-read whenever the output changes. A headset also
 on the far side of the radio, where no host can measure it, so if the words still run
 ahead of what you hear, add the difference with the lyric timing trim in settings.
 
-**Navidrome tracks cannot be scrubbed.** They arrive as HTTP streams, and cliamp 1.63.2
-cannot reposition one. Asking it to seek one skips to the next track instead, and on the
-last track of a queue that presents as playback stopping. The progress bar is drawn from
-the duration the server reports, but it is deliberately not interactive for a stream, and
-the seek keys do nothing there. Local files scrub normally.
+**Live radio cannot be scrubbed.** cliamp says for each track whether it can seek, and
+the progress bar and the seek keys follow that.
 
 **The volume slider moves cliamp's PipeWire stream, not cliamp's own gain.** It is the
 same thing the stock audio panel moves for `PipeWire ALSA [cliamp]`, so it changes only
@@ -176,18 +174,8 @@ slider to return to unity.
 **Rate following affects every application, not just cliamp.** The sample rate belongs
 to the whole audio graph. While your music plays at 44.1 kHz, a browser playing 48 kHz
 audio is the thing being resampled instead. It is released as soon as playback stops,
-so the effect lasts exactly as long as the music. Turn it off in settings if that trade
-is wrong for you.
-
-**Native rate following is off by default, and it works with the panel closed.**
-cliamp fixes its output rate when it starts and has no command to change it, so playing
-a 96 kHz file natively means restarting the daemon. That gaps the audio, and because
-cliamp has no jump-to-track command and cannot seek a stream, a Navidrome queue comes
-back at its first track; in a queue that mixes rates, skipping across a rate boundary
-therefore lands back on the first track. Turning the setting on keeps the status poll
-running, one socket request per interval, so the rate follows every track change
-whether or not the panel is open. Turn it on if you play local hi-res files and want
-the last resampler out of the path.
+so the effect lasts exactly as long as the music. It is off unless you turn it on in
+settings.
 
 **Bluetooth can never be bit-perfect, and that is not a Linux limitation.** A2DP
 carries SBC, AAC and similar, all lossy. AirPods offer only SBC, SBC-XQ and AAC, so
@@ -208,18 +196,26 @@ systemctl --user restart pipewire
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/thisisgm/omarchy-cliampui --enable
-omarchy bar put io.github.thisisgm.cliampui --section right
+omarchy plugin add https://github.com/palashisback/omarchy-cliampui --enable
+omarchy bar put io.github.palashisback.cliampui --section right
 ```
 
 `omarchy plugin add` is what keeps `omarchy plugin update` able to manage the copy
 afterwards. A hand cloned folder works but is invisible to that command.
 
-Then, once, point cliamp at your library and start the daemon:
+Then, once, point cliamp at your library:
 
 ```bash
 cliamp setup
-install -Dm644 ~/.config/omarchy/plugins/io.github.thisisgm.cliampui/cliamp-daemon.service ~/.local/share/systemd/user/cliamp-daemon.service
+```
+
+That is all you need if you play music from the cliamp window. To keep music playing with
+no window open, run the daemon instead. Only one cliamp can run at a time, so close the
+window first. This unit is carried over from the original and has not been tested with
+cliamp 3 yet.
+
+```bash
+install -Dm644 ~/.config/omarchy/plugins/io.github.palashisback.cliampui/cliamp-daemon.service ~/.local/share/systemd/user/cliamp-daemon.service
 systemctl --user daemon-reload
 systemctl --user enable --now cliamp-daemon.service
 chmod -R go= ~/.config/cliamp
@@ -239,21 +235,15 @@ play.
 ```bash
 systemctl --user disable --now cliamp-daemon.service
 rm -f ~/.local/share/systemd/user/cliamp-daemon.service
-cliamp playlist delete cliampui
-rm -rf ~/.local/state/omarchy/cliampui
-omarchy plugin remove io.github.thisisgm.cliampui
+omarchy plugin remove io.github.palashisback.cliampui
 ```
-
-`cliampui` is the scratch playlist the panel overwrites on every play, and its resolved
-stream URLs carry your salted Subsonic token, so it goes with the plugin. The state
-directory holds the one shot sample rate the daemon reads at startup, and it goes too.
 
 ## Development
 
 `Model.js` is pure JavaScript with no QML imports, so it is covered by tests:
 
 ```bash
-deno run --allow-read tests/model.test.js
+node tests/model.test.mjs
 ```
 
 The fixtures are lines a running cliamp actually printed, including the 88.2 kHz
@@ -261,10 +251,10 @@ substitution this machine performs.
 
 ## Support
 
-If this saved you an afternoon, you can
-[sponsor me on GitHub](https://github.com/sponsors/thisisgm) or
-[buy me a coffee](https://buymeacoffee.com/thisisgm).
+This plugin is GM's work. If it saved you an afternoon, you can
+[sponsor GM on GitHub](https://github.com/sponsors/thisisgm) or
+[buy GM a coffee](https://buymeacoffee.com/thisisgm).
 
 ## License
 
-MIT
+MIT, copyright 2026 GM. The changes in this fork are under the same license.

@@ -23,62 +23,91 @@ function defaultStatus() {
     shuffle: false,
     repeat: "Off",
     visualizer: "",
+    seekable: false,
+    artUrl: "",
     eqFlat: true,
     lastError: ""
   }
 }
 
-// Sample input, from a running instance:
-// {"ok":true,"state":"playing","track":{"title":"probe441","path":"/tmp/probe441.flac"},
-//  "position":16.87,"duration":600,"volume":-6.04,"total":1,"shuffle":false,"repeat":"Off",...}
-// A radio entry adds "stream":true inside track. When no socket exists cliamp exits 1
-// and prints a plain sentence instead of JSON.
-function parseStatus(raw) {
-  var out = defaultStatus()
-  var text = String(raw || "").trim()
-  if (text.length === 0) {
-    out.lastError = "cliamp returned nothing"
-    return out
-  }
-
+// Sample input, one line from the cliamp 3 socket, either a reply or an event:
+// {"version":3,"id":"status:4","ok":true,"result":{...}}
+// {"version":3,"id":"lyrics:9","ok":false,"error":{"code":"not_found","message":"no lyrics found"}}
+// {"version":3,"event":"state","seq":118,"data":{...}}
+// The id is "<tag>:<sequence>", so a reply names the request it answers.
+function parseFrame(raw) {
+  var out = { kind: "none", event: "", tag: "", seq: 0, ok: false, body: {}, errorCode: "", error: "" }
   var data = null
   try {
-    data = JSON.parse(text)
+    data = JSON.parse(trim(raw))
   } catch (e) {
-    out.lastError = elideError(text)
     return out
   }
-  if (!data || typeof data !== "object") {
-    out.lastError = elideError(text)
+  if (!data || typeof data !== "object") return out
+  if (data.event !== undefined) {
+    out.kind = "event"
+    out.event = String(data.event)
+    out.ok = true
+    out.body = data.data && typeof data.data === "object" ? data.data : {}
     return out
   }
-
+  if (data.ok === undefined) return out
+  out.kind = "reply"
+  var id = String(data.id === undefined || data.id === null ? "" : data.id).split(":")
+  out.tag = id[0]
+  out.seq = id.length > 1 ? numberOr(id[1], 0) : 0
   out.ok = data.ok === true
-  if (!out.ok) {
-    out.lastError = elideError(String(data.error || text))
+  if (out.ok) {
+    out.body = data.result && typeof data.result === "object" ? data.result : {}
     return out
   }
+  var error = data.error && typeof data.error === "object" ? data.error : {}
+  out.errorCode = String(error.code || "")
+  out.error = elideError(String(error.message || "cliamp refused the request"))
+  return out
+}
 
-  out.state = String(data.state || "stopped")
-  out.volumeDb = numberOr(data.volume, 0)
-  out.total = numberOr(data.total, 0)
-  out.index = numberOr(data.index, -1)
-  out.shuffle = data.shuffle === true
-  out.repeat = String(data.repeat || "Off")
-  out.visualizer = String(data.visualizer || "")
-  out.eqFlat = bandsAreFlat(data.eq_bands)
+// cliamp 3 writes the repeat mode in lower case. The panel shows it capitalised.
+var REPEAT_LABELS = { off: "Off", all: "All", one: "One" }
 
-  out.durationSec = numberOr(data.duration, 0)
-  out.positionSec = numberOr(data.position, 0)
+// Sample input, the cliamp 3 state object from state.get, an event or result.state:
+// {"revision":42,"player":{"state":"playing","position":42.5,"duration":183,"seekable":true},
+//  "track":{"path":"/music/song.flac","title":"Song","artist":"Artist","album_art_url":"https://.."},
+//  "queue":{"index":3,"length":12,"shuffle":false,"repeat":"off"},
+//  "settings":{"volume":-6,"eq":{"preset":"Flat","bands":[0,..]},"visualizer":"Bars"}}
+// track is null once playback has stopped.
+function parseState(state) {
+  var out = defaultStatus()
+  if (!state || typeof state !== "object" || !state.player) {
+    out.lastError = "cliamp returned no state"
+    return out
+  }
+  var player = state.player
+  var queue = state.queue || {}
+  var settings = state.settings || {}
 
-  var track = data.track
+  out.ok = true
+  out.state = String(player.state || "stopped")
+  out.positionSec = numberOr(player.position, 0)
+  out.durationSec = numberOr(player.duration, 0)
+  out.seekable = player.seekable === true
+  out.total = numberOr(queue.length, 0)
+  out.index = numberOr(queue.index, -1)
+  out.shuffle = queue.shuffle === true
+  out.repeat = REPEAT_LABELS[String(queue.repeat || "off")] || "Off"
+  out.volumeDb = numberOr(settings.volume, 0)
+  out.visualizer = String(settings.visualizer || "")
+  out.eqFlat = bandsAreFlat(settings.eq ? settings.eq.bands : null)
+
+  var track = state.track
   if (track && typeof track === "object") {
     out.title = String(track.title || "")
     out.path = String(track.path || "")
     out.artist = String(track.artist || "")
     out.album = String(track.album || "")
+    out.artUrl = String(track.album_art_url || "")
     out.isStream = track.stream === true
-    if (out.durationSec <= 0) out.durationSec = numberOr(track.duration_secs, 0)
+    if (out.durationSec <= 0) out.durationSec = numberOr(track.duration, 0)
   }
   return out
 }
@@ -170,12 +199,14 @@ function coverArtUrlFromStreamPath(path, size) {
   return base.slice(0, base.length - marker.length) + "/rest/getCoverArt?" + out.join("&")
 }
 
-// cliamp asks Navidrome for format=raw, so its absence on a Subsonic stream means
-// the server re-encoded the file before sending it.
+// cliamp 3 names a format only when its config asks for one. Without it Navidrome sends
+// the original file unless a player there is set to transcode, which cannot be seen from
+// here, so that case is null: neither a transcode nor proof that there was none.
 function transcodedFromPath(path) {
   var text = String(path || "")
   if (text.indexOf("/rest/stream") < 0) return false
-  return text.indexOf("format=raw") < 0
+  if (text.indexOf("format=raw") >= 0) return false
+  return text.indexOf("&format=") >= 0 || text.indexOf("?format=") >= 0 ? true : null
 }
 
 // Sample input, PipeWire props on a bluez sink:
@@ -197,33 +228,6 @@ function bluetoothCodecLabel(props) {
   return names[codec] || codec.toUpperCase()
 }
 
-// Sample input from `cliamp playlist list`, two leading spaces and a right hand count:
-//     Recently Played  8 tracks
-// A playlist saved from the Navidrome browser keeps the resolved stream URLs, which is
-// what lets a headless daemon play a library it cannot otherwise browse.
-function parsePlaylists(raw) {
-  var out = []
-  var lines = String(raw || "").split("\n")
-  for (var i = 0; i < lines.length; i++) {
-    var line = trim(lines[i])
-    if (line.length === 0) continue
-
-    var suffix = ""
-    if (endsWith(line, " tracks")) suffix = " tracks"
-    else if (endsWith(line, " track")) suffix = " track"
-    else continue
-
-    var head = line.slice(0, line.length - suffix.length)
-    var cut = head.length
-    while (cut > 0 && head.charAt(cut - 1) >= "0" && head.charAt(cut - 1) <= "9") cut--
-    var count = parseInt(head.slice(cut), 10)
-    var name = trim(head.slice(0, cut))
-    if (name.length === 0 || !isFinite(count)) continue
-    out.push({ name: name, count: count })
-  }
-  return out
-}
-
 // Sample input, what `omarchy bar set` stores without --json: the string "true", not a boolean.
 function asBool(value, fallback) {
   if (value === true || value === false) return value
@@ -232,57 +236,14 @@ function asBool(value, fallback) {
   return fallback
 }
 
-// The exact answer cliamp gives for a track it found no lyrics for, measured on the box.
-var NO_LYRICS_ERROR = "no lyrics found"
-
-// Sample input: {"ok":true,"state":"playing",..} {"ok":true,"lyrics":[..]} {"ok":true,"history":[..]} {"ok":true}
-// Only a status carries state; parsing an ack as one blanks the track.
-function messageKind(raw) {
-  var text = String(raw || "").trim()
-  if (text.length === 0) return "none"
-  var data = null
-  try {
-    data = JSON.parse(text)
-  } catch (e) {
-    return "ack"
-  }
-  if (!data || typeof data !== "object") return "ack"
-  if (data.lyrics !== undefined) return "lyrics"
-  // Matched whole: a command error that merely names a file cannot be swallowed as this.
-  if (data.ok === false && String(data.error || "") === NO_LYRICS_ERROR) return "lyrics"
-  if (data.history !== undefined) return "history"
-  if (data.state !== undefined) return "status"
-  return "ack"
-}
-
-// Sample input, a command reply that failed: {"ok":false,"error":"playlist not found"}
-function ackError(raw) {
-  var data = null
-  try {
-    data = JSON.parse(String(raw || "").trim())
-  } catch (e) {
-    return ""
-  }
-  if (!data || typeof data !== "object" || data.ok !== false) return ""
-  return String(data.error || "")
-}
-
-// Sample input, the reply to {"cmd":"lyrics"}, measured on the box:
-// {"ok":true,"lyrics":[{"start":30.23,"text":"One more time"}]}
-// A track with no lyrics answers {"ok":false,"error":"no lyrics found"} instead.
-function parseLyrics(raw) {
+// Sample input, the result of lyrics.get:
+// {"synced":true,"lines":[{"start":30.23,"text":"One more time"}]}
+// Lines without timing cannot follow the song, so only synced lyrics are used.
+function parseLyrics(result) {
   var out = []
-  var text = String(raw || "").trim()
-  if (text.length === 0) return out
-  var data = null
-  try {
-    data = JSON.parse(text)
-  } catch (e) {
-    return out
-  }
-  if (!data || data.ok !== true || !data.lyrics || data.lyrics.length === undefined) return out
-  for (var i = 0; i < data.lyrics.length; i++) {
-    var line = data.lyrics[i]
+  if (!result || result.synced !== true || !result.lines) return out
+  for (var i = 0; i < result.lines.length; i++) {
+    var line = result.lines[i]
     if (!line) continue
     var body = String(line.text || "")
     if (body.length === 0) continue
@@ -309,20 +270,8 @@ function activeLyricIndex(lines, positionSec) {
   return found
 }
 
-// cliamp only accepts these output rates, so a native rate outside the set cannot be
-// played natively at all and must not be chased. 88.2 and 176.4 kHz are not in it.
-var SUPPORTED_OUTPUT_RATES = [22050, 44100, 48000, 96000, 192000]
-
-function isSupportedOutputRate(rate) {
-  var value = numberOr(rate, 0)
-  for (var i = 0; i < SUPPORTED_OUTPUT_RATES.length; i++) {
-    if (SUPPORTED_OUTPUT_RATES[i] === value) return true
-  }
-  return false
-}
-
-// Sample input, one NDJSON frame from the bands command:
-// {"ok":true,"visualizer":"Bars","bands":[0.93,0.81,...]}
+// Sample input, one NDJSON frame from `cliamp visstream`:
+// {"visualizer":"Bars","bands":[0.93,0.81,...]}
 function parseBands(raw) {
   var out = []
   var text = String(raw || "").trim()
@@ -333,7 +282,7 @@ function parseBands(raw) {
   } catch (e) {
     return out
   }
-  if (!data || data.ok !== true || !data.bands || data.bands.length === undefined) return out
+  if (!data || !data.bands || data.bands.length === undefined) return out
   for (var i = 0; i < data.bands.length; i++) {
     var v = numberOr(data.bands[i], 0)
     out.push(v < 0 ? 0 : (v > 1 ? 1 : v))
@@ -341,58 +290,59 @@ function parseBands(raw) {
   return out
 }
 
-// Sample input, one JSON array from `cliamp-library albums` or `search`, mixing kinds:
-// [{"kind":"album","id":"7tO..","name":"Discovery","artist":"Daft Punk","songCount":14},
-//  {"kind":"song","id":"a9F..","name":"One More Time","artist":"Daft Punk","album":"Discovery","duration":320}]
-function parseResults(raw) {
+// The rows below all share one shape, so a single list can mix all three kinds.
+function row(kind, provider, id, name, artist, track) {
+  return { kind: kind, provider: provider, id: id, name: name, artist: artist, track: track }
+}
+
+// Sample input, items of provider.playlists:
+// [{"id":"5xC..","name":"All songs","provider":"navidrome","track_count":731}]
+function playlistRows(items, provider) {
   var out = []
-  var text = String(raw || "").trim()
-  if (text.length === 0) return out
-  var data = null
-  try {
-    data = JSON.parse(text)
-  } catch (e) {
-    return out
-  }
-  if (!data || data.length === undefined) return out
-  for (var i = 0; i < data.length; i++) {
-    var a = data[i]
-    if (!a || !a.id) continue
-    out.push({
-      kind: a.kind === "song" ? "song" : "album",
-      id: String(a.id),
-      name: String(a.name || ""),
-      artist: String(a.artist || ""),
-      album: String(a.album || ""),
-      songCount: numberOr(a.songCount, 0),
-      duration: numberOr(a.duration, 0)
-    })
+  for (var i = 0; items && i < items.length; i++) {
+    var p = items[i]
+    if (!p || !p.id) continue
+    out.push(row("playlist", provider, String(p.id), String(p.name || p.id), "", null))
   }
   return out
 }
 
-// Overwritten on every play, so it is plumbing rather than a playlist the user saved.
-var SCRATCH_PLAYLIST = "cliampui"
-
-// Saved playlists matched by name, as rows the same list can show.
-function matchPlaylists(playlists, query) {
+// Sample input, items of provider.albums:
+// [{"id":"7LI..","name":"Discovery","artist":"Daft Punk","year":2001,"track_count":14}]
+function albumRows(items, provider) {
   var out = []
-  var list = playlists && playlists.length !== undefined ? playlists : []
-  var needle = trim(query).toLowerCase()
-  for (var j = 0; j < list.length; j++) {
-    var name = String(list[j] && list[j].name || "")
-    if (name.length === 0) continue
-    if (name === SCRATCH_PLAYLIST) continue
-    if (needle.length > 0 && name.toLowerCase().indexOf(needle) === -1) continue
-    out.push({
-      kind: "playlist",
-      id: name,
-      name: name,
-      artist: "",
-      album: "",
-      songCount: numberOr(list[j].count, 0),
-      duration: 0
-    })
+  for (var i = 0; items && i < items.length; i++) {
+    var a = items[i]
+    if (!a || !a.id) continue
+    out.push(row("album", provider, String(a.id), String(a.name || ""), String(a.artist || ""), null))
+  }
+  return out
+}
+
+// Sample input, items of provider.search, which are whole tracks:
+// [{"path":"https://..","title":"One More Time","artist":"Daft Punk","album":"Discovery"}]
+// The track is kept as cliamp sent it, because queue.add wants it back unchanged.
+function songRows(items, provider) {
+  var out = []
+  for (var i = 0; items && i < items.length; i++) {
+    var s = items[i]
+    if (!s || !s.path) continue
+    out.push(row("song", provider, "", String(s.title || ""), String(s.artist || ""), s))
+  }
+  return out
+}
+
+// Every word has to appear somewhere in the name or the artist.
+function matchRows(rows, query) {
+  var words = trim(query).toLowerCase().split(/\s+/)
+  var out = []
+  for (var i = 0; rows && i < rows.length; i++) {
+    var text = (rows[i].name + " " + rows[i].artist).toLowerCase()
+    var hit = true
+    for (var j = 0; j < words.length; j++) {
+      if (text.indexOf(words[j]) < 0) { hit = false; break }
+    }
+    if (hit) out.push(rows[i])
   }
   return out
 }

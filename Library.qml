@@ -4,9 +4,8 @@ import QtQuick.Layouts
 import qs.Commons
 import qs.Ui
 
-// The library, browsed straight off the Subsonic server with the token cliamp already
-// published. Choosing an album replaces the queue in place, so the daemon never stops
-// and the terminal player is never needed to change what is playing.
+// The library, browsed over the socket cliamp already has open. A playlist or an album
+// replaces the queue in place, so the terminal player is never needed to change what plays.
 Column {
   id: root
 
@@ -128,8 +127,7 @@ Column {
     spacing: Style.space(8)
     visible: root.expanded
 
-    // search3 matches album, artist and song names, and saved playlists are matched
-    // locally, so one field reaches everything that can be played.
+    // The server searches songs. Playlists and albums are matched here by name and artist.
     TextField {
       id: search
       width: parent.width
