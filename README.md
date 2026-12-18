@@ -1,22 +1,35 @@
-# Cliamp for Omarchy, cliamp 3 port
+# Omarchy Cliamp Panel
 
-> **This is a fork of [thisisgm/omarchy-cliampui](https://github.com/thisisgm/omarchy-cliampui)
-> by GM, updated for cliamp 3.** The design, the panel and most of the code are GM's work.
-> If you find it useful, please [support the original author](#support).
-> The original speaks cliamp's first socket protocol, which cliamp 3 refuses.
+**Originally created by [GM (@thisisgm)](https://github.com/thisisgm) as
+[omarchy-cliampui](https://github.com/thisisgm/omarchy-cliampui).** This is a fork that
+makes it work with cliamp 3. The idea, the design, the screenshots and most of the code
+are GM's. If you like it, star the original and [support GM](#support).
 
-## What this fork changes
+## What changed from the original
 
-Tested with cliamp 3.0.2 and Navidrome. cliamp 1 and 2 are not supported.
+The original was written for cliamp 1. cliamp 3 replaced the way other programs talk to
+it and refuses the old requests, so play, pause, skip and lyrics stopped working. This
+fork was tested with cliamp 3.0.2 and Navidrome. It does not support cliamp 1 or 2.
 
-- Speaks version 3 of the cliamp protocol, and subscribes to changes rather than polling.
-- Browses playlists, albums and songs through cliamp itself. The helper that called the
-  server directly is gone, and so is the scratch playlist that held a login token.
-- Shows the playlists saved in Navidrome, not only the ones saved in cliamp.
-- Navidrome tracks can be scrubbed, because cliamp 3 can seek them.
-- Picking a song adds it to the queue and plays it, so the queue is kept.
-- Rate following is off by default, because it affects every application.
-- Relaunching cliamp at a track's native rate is removed.
+| | Original | This fork |
+| --- | --- | --- |
+| cliamp version | 1 | 3 |
+| Track changes | asks cliamp every few seconds while open | cliamp sends each change |
+| Library | a helper script calls the server with cliamp's login token | cliamp does the searching |
+| Playlists | those saved in cliamp | those saved in cliamp and in Navidrome |
+| Playing from the library | writes a playlist file that holds the token | writes no file |
+| Picking a song | replaces the queue | adds it to the queue and plays it |
+| Seeking in Navidrome tracks | not possible | works |
+| Cover art | worked out from the stream address | given by cliamp, with the old way as a fallback |
+| Rate following | on by default | off by default, because it affects every application |
+
+**Removed:** relaunching cliamp at a track's native sample rate, and the scripts behind it.
+
+**Not tested yet with cliamp 3:** the optional background daemon, switching the output and
+the volume slider.
+
+**Plugin id:** `io.github.palashisback.cliampui`, so it installs separately from the
+original. Enable only one of them.
 
 
 [cliamp](https://www.cliamp.stream/) in the Omarchy bar: what is playing, where it is
@@ -196,7 +209,7 @@ systemctl --user restart pipewire
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/palashisback/omarchy-cliampui --enable
+omarchy plugin add https://github.com/palashisback/omarchy-cliamp-panel --enable
 omarchy bar put io.github.palashisback.cliampui --section right
 ```
 
@@ -257,4 +270,5 @@ This plugin is GM's work. If it saved you an afternoon, you can
 
 ## License
 
-MIT, copyright 2026 GM. The changes in this fork are under the same license.
+MIT, copyright 2026 GM. See [LICENSE](LICENSE). The changes in this fork are under the
+same license.
